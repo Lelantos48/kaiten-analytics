@@ -1,0 +1,199 @@
+networks:
+  data_platform:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  superset_data:
+  airflow_logs:
+  airflow_dags:
+
+services:
+  postgres:
+    image: postgres:15
+    container_name: postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin123
+      POSTGRES_DB: shared_meta
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - data_platform
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d shared_meta"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  airflow-init:
+    image: apache/airflow:2.8.1
+    container_name: airflow_init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql://admin:admin123@postgres:5432/shared_meta
+      AIRFLOW__WEBSERVER__SECRET_KEY: NeQCKJIlvj477aySJv9oNP4UbG9U7McYqj45lVXFaBXZzHmH8iE5bgWh
+      AIRFLOW__WEBSERVER__SESSION_LIFETIME_MINUTES: 1440
+      _AIRFLOW_DB_UPGRADE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+      _AIRFLOW_WWW_USER_EMAIL: admin@example.com
+      KAITEN_BASE_URL: https://api.kaiten.ru/latest
+      KAITEN_API_TOKEN: ${KAITEN_API_TOKEN}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: shared_meta
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin123
+    volumes:
+      - ./src:/opt/airflow/src
+      - ./scripts:/opt/airflow/scripts
+      - ./airflow/config:/opt/airflow/config
+      - ./airflow/dags:/opt/airflow/dags
+      - ./requirements.txt:/opt/airflow/requirements.txt
+    networks:
+      - data_platform
+    command: bash -c "
+      pip install --no-cache-dir -r /opt/airflow/requirements.txt &&
+      airflow db upgrade && 
+      airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com || true &&
+      echo '✅ Airflow initialization completed'
+      "
+
+  airflow-webserver:
+    image: apache/airflow:2.8.1
+    container_name: airflow_webserver
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:admin123@postgres:5432/shared_meta
+      AIRFLOW__WEBSERVER__SECRET_KEY: NeQCKJIlvj477aySJv9oNP4UbG9U7McYqj45lVXFaBXZzHmH8iE5bgWh
+      AIRFLOW__WEBSERVER__SESSION_LIFETIME_MINUTES: 1440
+      AIRFLOW__CORE__STORE_SERIALIZED_DAGS: "False"
+      AIRFLOW__CORE__MIN_SERIALIZED_DAG_UPDATE_INTERVAL: 0
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "True"
+      KAITEN_BASE_URL: ${KAITEN_BASE_URL}
+      KAITEN_API_TOKEN: ${KAITEN_API_TOKEN}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: shared_meta
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin123
+      PYTHONPATH: /opt/airflow
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./src:/opt/airflow/src
+      - ./scripts:/opt/airflow/scripts
+      - ./airflow/config:/opt/airflow/config
+      - ./requirements.txt:/opt/airflow/requirements.txt
+    ports:
+      - "8080:8080"
+    networks:
+      - data_platform
+    command: bash -c "
+      pip install --no-cache-dir -r /opt/airflow/requirements.txt &&
+      airflow webserver
+      "
+
+  airflow-scheduler:
+    image: apache/airflow:2.8.1
+    container_name: airflow_scheduler
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:admin123@postgres:5432/shared_meta
+      AIRFLOW__WEBSERVER__SECRET_KEY: NeQCKJIlvj477aySJv9oNP4UbG9U7McYqj45lVXFaBXZzHmH8iE5bgWh
+      AIRFLOW__WEBSERVER__SESSION_LIFETIME_MINUTES: 1440
+      AIRFLOW__CORE__STORE_SERIALIZED_DAGS: "False"
+      AIRFLOW__CORE__MIN_SERIALIZED_DAG_UPDATE_INTERVAL: 0
+      KAITEN_BASE_URL: ${KAITEN_BASE_URL}
+      KAITEN_API_TOKEN: ${KAITEN_API_TOKEN}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: shared_meta
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin123
+      PYTHONPATH: /opt/airflow
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./src:/opt/airflow/src
+      - ./scripts:/opt/airflow/scripts
+      - ./airflow/config:/opt/airflow/config
+      - ./requirements.txt:/opt/airflow/requirements.txt
+    networks:
+      - data_platform
+    command: bash -c "
+      pip install --no-cache-dir -r /opt/airflow/requirements.txt &&
+      airflow scheduler
+      "
+
+  superset-init:
+    image: apache/superset:latest
+    container_name: superset_init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SUPERSET_SECRET_KEY: your_secret_key_here
+      SUPERSET_SQLALCHEMY_DATABASE_URI: postgresql://admin:admin123@postgres:5432/shared_meta
+    volumes:
+      - superset_data:/app/superset_home
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py
+    networks:
+      - data_platform
+    command: >
+      sh -c "
+      superset db upgrade &&
+      superset init &&
+      superset fab create-admin
+      --username admin
+      --password admin
+      --firstname Admin
+      --lastname Superset
+      --email admin@superset.com || true &&
+      echo '✅ Superset initialization completed'
+      "
+    restart: "no"
+
+  superset:
+    image: apache/superset:latest
+    container_name: superset
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      superset-init:
+        condition: service_completed_successfully
+    environment:
+      SUPERSET_SECRET_KEY: your_secret_key_here
+      SUPERSET_SQLALCHEMY_DATABASE_URI: postgresql://admin:admin123@postgres:5432/shared_meta
+      PYTHONPATH: /app/superset_home/.local/lib/python3.10/site-packages
+    volumes:
+      - superset_data:/app/superset_home
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py
+    ports:
+      - "8088:8088"
+    networks:
+      - data_platform
+    command: superset run -h 0.0.0.0 -p 8088

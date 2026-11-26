@@ -1,0 +1,15 @@
+# Основные зависимости для ETL
+pandas==2.0.3
+numpy==1.24.3
+sqlalchemy==1.4.51
+psycopg2-binary==2.9.9
+requests==2.31.0
+python-dotenv==1.0.0
+
+# Дополнительные
+pyyaml==6.0.1
+click==8.1.7
+
+# Убираем Airflow провайдеры отсюда, они уже есть в образе
+# apache-airflow-providers-postgres==5.5.1
+# apache-airflow-providers-http==4.5.0

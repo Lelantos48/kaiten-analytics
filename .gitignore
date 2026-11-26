@@ -1,0 +1,44 @@
+# Секреты и переменные окружения
+.env
+.env.*
+!.env.example
+
+# Данные и состояние контейнеров
+postgres_data/
+superset_data/
+airflow_logs/
+
+# Логи
+*.log
+logs/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+*.pid
+
+# Airflow
+airflow/logs/
+airflow/plugins/__pycache__/
+
+# Superset
+superset/superset_home/
