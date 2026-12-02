@@ -68,7 +68,11 @@ CACHE_CONFIG = {
 DATA_CACHE_CONFIG = {
     "CACHE_TYPE": "SupersetMetastoreCache",
     "CACHE_KEY_PREFIX": "superset_",          # Должен совпадать с CACHE_CONFIG
-    "CACHE_DEFAULT_TIMEOUT": 86400,            # Время кэширования данных диаграмм 24 часа
+    # Время кэширования данных диаграмм — 3 часа.
+    # Основной сброс делает ETL после обновления витрины (invalidate_superset_cache),
+    # а этот TTL — страховка: если прогон упадёт на последнем шаге, дэшборд
+    # покажет данные не старше 3 часов, а не суток.
+    "CACHE_DEFAULT_TIMEOUT": 10800,
 }
 
 # Кэш состояния фильтров (требуется Superset, используется кэш метаданных по умолчанию)
