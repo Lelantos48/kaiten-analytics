@@ -55,17 +55,24 @@ class KaitenAPIClient:
             return result.get('items', [])
         return []
 
-    def get_cards(self, board_id: int, limit: int = 100, offset: int = 0) -> List[Dict]:
+    def get_cards(self, board_id: int, limit: int = 100, offset: int = 0,
+                  condition: int = 1) -> List[Dict]:
         """
         Получение карточек на доске по числовому ID.
+
         Начиная с 01.11.2026 Kaiten не возвращает карточки в ответах досок,
         поэтому используем GET /cards с фильтром board_id и пагинацией.
+
+        condition: 1 — живые карточки, 2 — архивные, 3 — удалённые.
+        Загружать нужно и 1, и 2: карточка, которую переместили в «Готово» и
+        заархивировали, пропадает из выдачи condition=1, и её колонка в БД
+        остаётся такой, какой была при первой загрузке.
         """
         params = {
             'board_id': board_id,
             'limit': limit,
             'offset': offset,
-            'condition': 1  # 1 = активные (live) карточки
+            'condition': condition
         }
         result = self._make_request('GET', 'cards', params=params)
         if isinstance(result, list):

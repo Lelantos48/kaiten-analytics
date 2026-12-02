@@ -150,26 +150,30 @@ class KaitenPipeline:
             if not board_id:
                 continue
             # Кайтен отдаёт не более 100 карточек за один запрос, поэтому читаем
-            # все страницы. Раньше запрашивалась только первая страница, и всё,
-            # что в неё не попало, не обновлялось в БД вообще.
+            # все страницы. И читаем ДВА состояния: живые (condition=1) и
+            # архивные (condition=2). Раньше запрашивались только живые, и
+            # заархивированная карточка (например, перемещённая в «Готово»)
+            # навсегда оставалась в БД в своей прежней колонке.
             cards: List[Dict] = []
             page_size = 100
-            offset = 0
-            while True:
-                page = self._safe_api_call(
-                    self.api.get_cards, int(board_id),
-                    limit=page_size, offset=offset,
-                    default=[], context=f"Карточки доски {board_id}"
-                )
-                if not page:
-                    break
-                cards.extend(page)
-                if len(page) < page_size:
-                    break
-                offset += page_size
-                if offset >= 10000:  # предохранитель от бесконечного цикла
-                    logger.warning(f"⚠️ Доска {board_id}: достигнут предел пагинации")
-                    break
+            for condition in (1, 2):
+                offset = 0
+                while True:
+                    page = self._safe_api_call(
+                        self.api.get_cards, int(board_id),
+                        limit=page_size, offset=offset, condition=condition,
+                        default=[],
+                        context=f"Карточки доски {board_id} (condition={condition})"
+                    )
+                    if not page:
+                        break
+                    cards.extend(page)
+                    if len(page) < page_size:
+                        break
+                    offset += page_size
+                    if offset >= 20000:  # предохранитель от бесконечного цикла
+                        logger.warning(f"⚠️ Доска {board_id}: достигнут предел пагинации")
+                        break
             if not cards:
                 skipped += 1
                 continue
