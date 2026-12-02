@@ -3,6 +3,7 @@
 """
 import logging
 import requests
+from datetime import datetime
 from typing import Dict, Any, Optional, List
 
 from src.connectors.kaiten_api import KaitenAPIClient
@@ -10,6 +11,17 @@ from src.connectors.postgres_connector import PostgresConnector
 from src.extractors.custom_fields_extractor import CustomFieldsExtractor
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_event_time(record: Dict[str, Any]) -> Optional[datetime]:
+    """Время события истории перемещений (поле 'changed' в ответе Кайтен)."""
+    value = record.get('changed')
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).strip().replace('Z', '+00:00'))
+    except (TypeError, ValueError):
+        return None
 
 
 class KaitenPipeline:
@@ -137,11 +149,28 @@ class KaitenPipeline:
             board_id = board.get('board_id')
             if not board_id:
                 continue
-            cards = self._safe_api_call(
-                self.api.get_cards, int(board_id),
-                default=[], context=f"Карточки доски {board_id}"
-            )
-            if cards is None:
+            # Кайтен отдаёт не более 100 карточек за один запрос, поэтому читаем
+            # все страницы. Раньше запрашивалась только первая страница, и всё,
+            # что в неё не попало, не обновлялось в БД вообще.
+            cards: List[Dict] = []
+            page_size = 100
+            offset = 0
+            while True:
+                page = self._safe_api_call(
+                    self.api.get_cards, int(board_id),
+                    limit=page_size, offset=offset,
+                    default=[], context=f"Карточки доски {board_id}"
+                )
+                if not page:
+                    break
+                cards.extend(page)
+                if len(page) < page_size:
+                    break
+                offset += page_size
+                if offset >= 10000:  # предохранитель от бесконечного цикла
+                    logger.warning(f"⚠️ Доска {board_id}: достигнут предел пагинации")
+                    break
+            if not cards:
                 skipped += 1
                 continue
             for card_data in cards:
@@ -205,9 +234,17 @@ class KaitenPipeline:
             if history is None:
                 skipped += 1
                 continue
-            for record in history:
-                self.db.insert_location_history(record, str(card_id))
-                total += 1
+            # API отдаёт события без явного «из какой колонки» и не всегда по
+            # порядку, поэтому сортируем по времени, а предыдущую колонку
+            # восстанавливаем сами: она и есть from_column_id следующего события.
+            events = [h for h in history if _parse_event_time(h) is not None]
+            events.sort(key=_parse_event_time)
+            prev_column_id = None
+            for record in events:
+                total += self.db.insert_location_history(
+                    record, str(card_id), from_column_id=prev_column_id
+                )
+                prev_column_id = record.get('column_id')
             if i % batch_size == 0:
                 logger.info(f"  Обработано {i} из {len(cards)} карточек")
         logger.info(f"✅ Загружено {total} записей истории (пропущено карточек: {skipped})")

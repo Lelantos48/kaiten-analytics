@@ -2,6 +2,7 @@ import os
 import logging
 import psycopg2
 import json
+from datetime import datetime, timezone
 from psycopg2.extras import RealDictCursor
 from typing import List, Dict, Any, Optional
 
@@ -157,21 +158,67 @@ class PostgresConnector:
             cur.close()
             conn.close()
 
+    @staticmethod
+    def _to_timestamp(value) -> Optional[datetime]:
+        """
+        Приводит дату из API Кайтен к datetime без таймзоны (UTC).
+
+        API отдаёт ISO-8601 в UTC, например '2026-11-30T08:46:10.854Z'.
+        В колонки типа timestamp without time zone пишем UTC без сдвига,
+        чтобы результат не зависел от таймзоны сессии PostgreSQL.
+        """
+        if value is None or value == '':
+            return None
+        if isinstance(value, datetime):
+            dt = value
+        else:
+            try:
+                dt = datetime.fromisoformat(str(value).strip().replace('Z', '+00:00'))
+            except (TypeError, ValueError):
+                logger.warning(f"⚠️ Не удалось разобрать дату: {value!r}")
+                return None
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+
     def insert_or_update_card(self, card_data: Dict[str, Any]) -> None:
-        """Вставка или обновление карточки"""
+        """
+        Вставка или обновление карточки.
+
+        ВАЖНО: при конфликте обновляются ВСЕ изменяемые поля карточки, а не только
+        title/task_type/is_closed. Раньше column_id не было в DO UPDATE, поэтому
+        перемещение карточки в Кайтене никогда не доезжало до БД: карточка
+        навсегда оставалась в той колонке, в которой была впервые загружена
+        (витрина dashboard_data_mv берёт колонку именно из cards.column_id).
+        """
         conn = self.get_connection()
         cur = conn.cursor()
         try:
-            import json
             card_id = str(card_data.get('id'))
+            # API Кайтен возвращает created/updated (а не created_at/updated_at),
+            # поэтому старый код писал в эти колонки NULL для всех карточек.
+            created_at = self._to_timestamp(
+                card_data.get('created_at') or card_data.get('created')
+            )
+            updated_at = self._to_timestamp(
+                card_data.get('updated_at') or card_data.get('updated')
+            )
             cur.execute("""
                 INSERT INTO kaiten.cards (card_id, title, board_id, column_id, space_id, task_type, is_closed, assignee_id, card_type_id, created_at, updated_at, properties, raw_data)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (card_id) DO UPDATE SET
                     title = EXCLUDED.title,
+                    board_id = EXCLUDED.board_id,
+                    column_id = EXCLUDED.column_id,
+                    space_id = EXCLUDED.space_id,
                     task_type = EXCLUDED.task_type,
                     is_closed = EXCLUDED.is_closed,
-                    updated_at = EXCLUDED.updated_at
+                    assignee_id = EXCLUDED.assignee_id,
+                    card_type_id = EXCLUDED.card_type_id,
+                    properties = EXCLUDED.properties,
+                    raw_data = EXCLUDED.raw_data,
+                    created_at = COALESCE(kaiten.cards.created_at, EXCLUDED.created_at),
+                    updated_at = COALESCE(EXCLUDED.updated_at, kaiten.cards.updated_at)
             """, (
                 card_id,
                 card_data.get('title', ''),
@@ -182,8 +229,8 @@ class PostgresConnector:
                 card_data.get('is_closed', False),
                 str(card_data.get('assignee_id')) if card_data.get('assignee_id') else None,
                 str(card_data.get('card_type_id')) if card_data.get('card_type_id') else None,
-                card_data.get('created_at'),
-                card_data.get('updated_at'),
+                created_at,
+                updated_at,
                 json.dumps(card_data.get('properties')) if card_data.get('properties') else None,
                 json.dumps(card_data)  # raw_data - вся карточка в JSON
             ))
@@ -274,23 +321,86 @@ class PostgresConnector:
             cur.close()
             conn.close()
 
-    def insert_location_history(self, record: Dict[str, Any], card_id: str) -> None:
-        """Вставка записи истории перемещений"""
+    def _cached_ids(self, table: str, id_column: str) -> set:
+        """
+        Кэш существующих идентификаторов для проверки внешних ключей.
+        Нужен, чтобы история перемещений не падала на FK, если событие
+        ссылается на колонку или пользователя, которых уже нет в справочниках.
+        """
+        cache_attr = f"_ids_{table}"
+        cached = getattr(self, cache_attr, None)
+        if cached is None:
+            conn = self.get_connection()
+            cur = conn.cursor()
+            try:
+                cur.execute(f"SELECT {id_column} FROM kaiten.{table}")
+                cached = {str(row[0]) for row in cur.fetchall()}
+            finally:
+                cur.close()
+                conn.close()
+            setattr(self, cache_attr, cached)
+        return cached
+
+    def insert_location_history(self, record: Dict[str, Any], card_id: str,
+                                from_column_id: Optional[str] = None) -> int:
+        """
+        Вставка записи истории перемещений. Возвращает 1, если строка записана,
+        и 0, если событие пропущено.
+
+        API Кайтен (GET /cards/{id}/location-history) отдаёт по каждому событию:
+            column_id  — колонка, в которую карточка попала
+            changed    — время события
+            author_id  — кто переместил
+        Полей moved_at / to_column_id / user_id в ответе НЕТ. Раньше код читал
+        именно их, поэтому в БД писались строки из одних NULL. А так как в
+        moved_at тоже был NULL, уникальный индекс (card_id, moved_at) не
+        срабатывал (NULL не равен NULL) и каждый запуск ETL добавлял новую
+        порцию пустых строк — так и накопилось 173 тысячи мусорных записей.
+        """
+        to_column_id = record.get('to_column_id') or record.get('column_id')
+        moved_at = self._to_timestamp(record.get('moved_at') or record.get('changed'))
+        user_id = record.get('user_id') or record.get('author_id')
+        if from_column_id is None:
+            from_column_id = record.get('from_column_id')
+
+        # Событие без времени бессмысленно и снова сломает уникальность
+        if moved_at is None:
+            logger.debug(f"⚠️ Карточка {card_id}: событие истории без времени, пропуск")
+            return 0
+
+        columns_ok = self._cached_ids('columns', 'column_id')
+        users_ok = self._cached_ids('users', 'user_id')
+
+        def _fk(value: Optional[str], valid: set, what: str) -> Optional[str]:
+            if value is None or value == '':
+                return None
+            value = str(value)
+            if value not in valid:
+                logger.warning(
+                    f"⚠️ Карточка {card_id}: {what} {value} отсутствует в справочнике, пишу NULL"
+                )
+                return None
+            return value
+
         conn = self.get_connection()
         cur = conn.cursor()
         try:
             cur.execute("""
                 INSERT INTO kaiten.card_location_history (card_id, from_column_id, to_column_id, moved_at, user_id)
                 VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (card_id, moved_at) DO NOTHING
+                ON CONFLICT (card_id, moved_at) DO UPDATE SET
+                    from_column_id = EXCLUDED.from_column_id,
+                    to_column_id = EXCLUDED.to_column_id,
+                    user_id = EXCLUDED.user_id
             """, (
                 card_id,
-                str(record.get('from_column_id')) if record.get('from_column_id') else None,
-                str(record.get('to_column_id')) if record.get('to_column_id') else None,
-                record.get('moved_at'),
-                str(record.get('user_id')) if record.get('user_id') else None
+                _fk(from_column_id, columns_ok, 'колонка-источник'),
+                _fk(to_column_id, columns_ok, 'колонка-назначение'),
+                moved_at,
+                _fk(user_id, users_ok, 'пользователь')
             ))
             conn.commit()
+            return 1
         except Exception as e:
             conn.rollback()
             logger.error(f"❌ Ошибка сохранения истории перемещений: {e}")
