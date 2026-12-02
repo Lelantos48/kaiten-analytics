@@ -1,0 +1,19 @@
+# .dockerignore
+# Контекст сборки образа Airflow (airflow/Dockerfile) — из него нужен только
+# requirements.txt. Всё остальное только замедляет сборку, а логи за всё время
+# работы проекта весят особенно много.
+airflow/logs/
+airflow/dags/
+airflow/plugins/
+airflow/config/
+superset/
+scripts/
+src/
+init.sql/
+**/__pycache__/
+**/*.pyc
+**/*.swp
+*.log
+.git/
+.gitignore
+.vscode/

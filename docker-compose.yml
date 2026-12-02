@@ -31,21 +31,30 @@ services:
       retries: 5
 
   airflow-init:
-    image: apache/airflow:2.8.1
+    # Образ собирается из airflow/Dockerfile: зависимости ETL ставятся один раз
+    # при сборке, а не при каждом старте контейнера (подробности в Dockerfile).
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    image: kaiten-airflow:2.8.1
     container_name: airflow_init
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql://admin:admin123@postgres:5432/shared_meta
-      AIRFLOW__WEBSERVER__SECRET_KEY: NeQCKJIlvj477aySJv9oNP4UbG9U7McYqj45lVXFaBXZzHmH8iE5bgWh
+      # Один и тот же SECRET_KEY у всех сервисов Airflow: при смене значения
+      # все сессии сбрасываются и пользователей выкидывает на /login.
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
       AIRFLOW__WEBSERVER__SESSION_LIFETIME_MINUTES: 1440
+      AIRFLOW__WEBSERVER__CONFIG_FILE: /opt/airflow/webserver_config.py
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       _AIRFLOW_DB_UPGRADE: 'true'
       _AIRFLOW_WWW_USER_CREATE: 'true'
       _AIRFLOW_WWW_USER_USERNAME: admin
       _AIRFLOW_WWW_USER_PASSWORD: admin
       _AIRFLOW_WWW_USER_EMAIL: admin@example.com
-      KAITEN_BASE_URL: https://api.kaiten.ru/latest
+      KAITEN_BASE_URL: ${KAITEN_BASE_URL}
       KAITEN_API_TOKEN: ${KAITEN_API_TOKEN}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
@@ -57,18 +66,25 @@ services:
       - ./scripts:/opt/airflow/scripts
       - ./airflow/config:/opt/airflow/config
       - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/webserver_config.py:/opt/airflow/webserver_config.py:ro
       - ./requirements.txt:/opt/airflow/requirements.txt
     networks:
       - data_platform
+    # Раньше весь блок был обёрнут в `|| true`: если `airflow db upgrade` падал,
+    # контейнер всё равно завершался с кодом 0, и webserver со scheduler
+    # стартовали на неподготовленной базе. Теперь ошибка миграции видна.
+    # Терпимым оставлено только создание пользователя: он может уже существовать.
     command: bash -c "
-      pip install --no-cache-dir -r /opt/airflow/requirements.txt &&
-      airflow db upgrade && 
-      airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com || true &&
+      airflow db upgrade &&
+      (airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com || echo 'admin already exists') &&
       echo '✅ Airflow initialization completed'
       "
 
   airflow-webserver:
-    image: apache/airflow:2.8.1
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    image: kaiten-airflow:2.8.1
     container_name: airflow_webserver
     restart: unless-stopped
     depends_on:
@@ -79,11 +95,17 @@ services:
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:admin123@postgres:5432/shared_meta
-      AIRFLOW__WEBSERVER__SECRET_KEY: NeQCKJIlvj477aySJv9oNP4UbG9U7McYqj45lVXFaBXZzHmH8iE5bgWh
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
       AIRFLOW__WEBSERVER__SESSION_LIFETIME_MINUTES: 1440
-      AIRFLOW__CORE__STORE_SERIALIZED_DAGS: "False"
-      AIRFLOW__CORE__MIN_SERIALIZED_DAG_UPDATE_INTERVAL: 0
-      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "True"
+      # Отдельное имя cookie для Airflow (файл airflow/webserver_config.py).
+      # Без него Airflow и Superset затирают сессии друг друга, потому что оба
+      # открываются на localhost в разных портах и по умолчанию называют cookie
+      # одинаково — "session". Это и было причиной постоянных выходов.
+      AIRFLOW__WEBSERVER__CONFIG_FILE: /opt/airflow/webserver_config.py
+      # Примерные DAG'и не нужны: меньше парсинга при каждом запросе к webserver
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      # Конфиг с паролями больше не отдаётся наружу через страницу /welcome
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "False"
       KAITEN_BASE_URL: ${KAITEN_BASE_URL}
       KAITEN_API_TOKEN: ${KAITEN_API_TOKEN}
       POSTGRES_HOST: postgres
@@ -96,6 +118,7 @@ services:
       - ./airflow/dags:/opt/airflow/dags
       - ./airflow/logs:/opt/airflow/logs
       - ./airflow/plugins:/opt/airflow/plugins
+      - ./airflow/webserver_config.py:/opt/airflow/webserver_config.py:ro
       - ./src:/opt/airflow/src
       - ./scripts:/opt/airflow/scripts
       - ./airflow/config:/opt/airflow/config
@@ -104,13 +127,14 @@ services:
       - "8080:8080"
     networks:
       - data_platform
-    command: bash -c "
-      pip install --no-cache-dir -r /opt/airflow/requirements.txt &&
-      airflow webserver
-      "
+    # Зависимости уже в образе (см. airflow/Dockerfile) — старт мгновенный.
+    command: airflow webserver
 
   airflow-scheduler:
-    image: apache/airflow:2.8.1
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    image: kaiten-airflow:2.8.1
     container_name: airflow_scheduler
     restart: unless-stopped
     depends_on:
@@ -121,10 +145,9 @@ services:
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:admin123@postgres:5432/shared_meta
-      AIRFLOW__WEBSERVER__SECRET_KEY: NeQCKJIlvj477aySJv9oNP4UbG9U7McYqj45lVXFaBXZzHmH8iE5bgWh
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
       AIRFLOW__WEBSERVER__SESSION_LIFETIME_MINUTES: 1440
-      AIRFLOW__CORE__STORE_SERIALIZED_DAGS: "False"
-      AIRFLOW__CORE__MIN_SERIALIZED_DAG_UPDATE_INTERVAL: 0
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       KAITEN_BASE_URL: ${KAITEN_BASE_URL}
       KAITEN_API_TOKEN: ${KAITEN_API_TOKEN}
       POSTGRES_HOST: postgres
@@ -133,6 +156,10 @@ services:
       POSTGRES_USER: admin
       POSTGRES_PASSWORD: admin123
       PYTHONPATH: /opt/airflow
+      SUPERSET_URL: ${SUPERSET_URL}
+      SUPERSET_USERNAME: ${SUPERSET_USERNAME}
+      SUPERSET_PASSWORD: ${SUPERSET_PASSWORD}
+      SUPERSET_DATASET_UID: ${SUPERSET_DATASET_UID}
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - ./airflow/logs:/opt/airflow/logs
@@ -143,41 +170,60 @@ services:
       - ./requirements.txt:/opt/airflow/requirements.txt
     networks:
       - data_platform
-    command: bash -c "
-      pip install --no-cache-dir -r /opt/airflow/requirements.txt &&
-      airflow scheduler
-      "
+    # Зависимости уже в образе (см. airflow/Dockerfile) — старт мгновенный.
+    command: airflow scheduler
 
   superset-init:
-    image: apache/superset:latest
+    # Версия зафиксирована по digest вместо :latest. При :latest команда
+    # `superset db upgrade` при каждом старте могла молча утащить систему на
+    # мажорное обновление и необратимо перестроить базу метаданных Superset.
+    # Обновление — осознанно: заменить digest ниже на актуальный.
+    image: apache/superset@sha256:fb3464528ec7076f91195f0ff7835755aa023e281f1bb78a84782ce7a36b3705
     container_name: superset_init
     depends_on:
       postgres:
         condition: service_healthy
     environment:
-      SUPERSET_SECRET_KEY: your_secret_key_here
-      SUPERSET_SQLALCHEMY_DATABASE_URI: postgresql://admin:admin123@postgres:5432/shared_meta
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      # Драйвер PostgreSQL (psycopg2-binary) установлен в пользовательский
+      # site-packages внутри тома superset_data. Без этого PYTHONPATH
+      # `superset db upgrade` падал с ModuleNotFoundError: No module named 'psycopg2',
+      # то есть база Superset не инициализировалась вообще.
+      PYTHONPATH: /app/superset_home/.local/lib/python3.10/site-packages
+      # Те же переменные, что и у основного контейнера. Без них
+      # superset_config.py падал с KeyError: 'DATABASE_USER', и инициализация
+      # молча не выполнялась (см. команду ниже).
+      DATABASE_USER: ${POSTGRES_USER}
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD}
+      DATABASE_HOST: ${POSTGRES_HOST}
+      DATABASE_PORT: ${POSTGRES_PORT}
+      DATABASE_DB: superset_meta
     volumes:
       - superset_data:/app/superset_home
-      - ./superset/superset_config.py:/app/pythonpath/superset_config.py
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
     networks:
       - data_platform
+    # Раньше весь блок был обёрнут в `|| true`: при падении `superset db upgrade`
+    # контейнер всё равно завершался с кодом 0, и main-сервис стартовал на
+    # неподготовленной базе. Теперь ошибки миграции/инициализации видны.
+    # Терпимым оставлено только создание админа: он может уже существовать.
     command: >
       sh -c "
       superset db upgrade &&
       superset init &&
-      superset fab create-admin
+      (superset fab create-admin
       --username admin
       --password admin
       --firstname Admin
       --lastname Superset
-      --email admin@superset.com || true &&
+      --email admin@superset.com || echo 'admin already exists') &&
       echo '✅ Superset initialization completed'
       "
     restart: "no"
 
   superset:
-    image: apache/superset:latest
+    image: apache/superset@sha256:fb3464528ec7076f91195f0ff7835755aa023e281f1bb78a84782ce7a36b3705
     container_name: superset
     restart: unless-stopped
     depends_on:
@@ -186,14 +232,33 @@ services:
       superset-init:
         condition: service_completed_successfully
     environment:
-      SUPERSET_SECRET_KEY: your_secret_key_here
-      SUPERSET_SQLALCHEMY_DATABASE_URI: postgresql://admin:admin123@postgres:5432/shared_meta
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
       PYTHONPATH: /app/superset_home/.local/lib/python3.10/site-packages
+      DATABASE_USER: ${POSTGRES_USER}
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD}
+      DATABASE_HOST: ${POSTGRES_HOST}
+      DATABASE_PORT: ${POSTGRES_PORT}
+      DATABASE_DB: superset_meta
     volumes:
       - superset_data:/app/superset_home
-      - ./superset/superset_config.py:/app/pythonpath/superset_config.py
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
     ports:
       - "8088:8088"
     networks:
       - data_platform
-    command: superset run -h 0.0.0.0 -p 8088
+    # Раньше здесь был `superset run` — отладочный сервер Werkzeug, который не
+    # рассчитан на несколько одновременных запросов (дашборд грузит диаграммы
+    # параллельно) и не имеет таймаутов/перезапуска воркеров. Заменён на
+    # gunicorn — так же, как в официальном образе Superset.
+    command: >
+      gunicorn
+      --bind 0.0.0.0:8088
+      --workers 2
+      --worker-class gthread
+      --threads 20
+      --timeout 120
+      --graceful-timeout 120
+      --limit-request-line 0
+      --limit-request-field_size 0
+      "superset.app:create_app()"
