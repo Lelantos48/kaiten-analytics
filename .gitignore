@@ -42,3 +42,11 @@ airflow/plugins/__pycache__/
 
 # Superset
 superset/superset_home/
+
+# Локальные выгрузки и артефакты — не для репозитория.
+# Дамп базы может весить десятки мегабайт и содержать реальные данные.
+shared_meta_backup.sql
+*_backup.sql
+dashboards.zip
+slices_data.sql
+temp_tables.txt
