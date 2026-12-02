@@ -10,7 +10,6 @@ from airflow.utils.dates import days_ago
 import logging
 import sys
 import os
-import requests
 import psycopg2
 
 # Добавляем путь для импортов из src
@@ -75,67 +74,45 @@ def refresh_matview():
 
 def invalidate_superset_cache():
     """
-    Логинится в Superset, получает CSRF-токен и инвалидирует кэш
-    для датасета dashboard_data_mv.
+    Сбрасывает кэш данных Superset, чтобы после обновления витрины на дэшборде
+    сразу появились свежие данные.
+
+    ПОЧЕМУ НЕ ЧЕРЕЗ API:
+    Штатный способ — POST /api/v1/cachekey/invalidate с datasource_uid — в этой
+    конфигурации не работает. Он ищет записи в таблице CacheKey (cache_keys в
+    метабазе Superset), а та пуста, потому что Superset регистрирует там ключи
+    только при STORE_CACHE_KEYS_IN_METADATA_DB = True (по умолчанию False).
+    То есть запрос отвечает 200 OK, не удаляя ни одной записи, и дэшборд ещё
+    сутки показывает данные из кэша (DATA_CACHE_CONFIG: 86400 секунд).
+
+    Поэтому чистим кэш напрямую. Данные SupersetMetastoreCache лежат в таблице
+    key_value метабазы Superset: кэш метаданных, кэш данных диаграмм и состояние
+    фильтров. Это именно кэш — всё восстановится при следующем открытии
+    дэшборда, а данные в нём всегда пересобираются из БД.
     """
-    superset_url = os.getenv("SUPERSET_URL", "http://superset:8088")
-    username = os.getenv("SUPERSET_USERNAME", "admin")
-    password = os.getenv("SUPERSET_PASSWORD", "admin")
-    dataset_uid = os.getenv("SUPERSET_DATASET_UID", "")
-
-    if not dataset_uid:
-        logger.warning("⚠️ SUPERSET_DATASET_UID не задан — пропускаю сброс кэша")
-        return "skipped: no dataset uid"
-
-    # Используем Session, чтобы автоматически сохранять cookies
-    session = requests.Session()
-
-    # 1. Логин и получение JWT
-    login_url = f"{superset_url}/api/v1/security/login"
-    login_payload = {"username": username, "password": password, "provider": "db"}
-
+    meta_db = os.getenv("SUPERSET_META_DB", "superset_meta")
+    conn = psycopg2.connect(
+        host=os.getenv("POSTGRES_HOST", "postgres"),
+        port=int(os.getenv("POSTGRES_PORT", 5432)),
+        database=meta_db,
+        user=os.getenv("POSTGRES_USER", "admin"),
+        password=os.getenv("POSTGRES_PASSWORD", "admin123"),
+    )
     try:
-        login_resp = session.post(login_url, json=login_payload, timeout=30)
-        login_resp.raise_for_status()
-        access_token = login_resp.json().get("access_token")
-        if not access_token:
-            raise ValueError("access_token не найден")
-        logger.info("✅ Получен access_token")
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM key_value WHERE resource = 'superset_metastore_cache'"
+            )
+            deleted = cur.rowcount
+        conn.commit()
+        logger.info(f"✅ Кэш Superset очищен: удалено записей {deleted}")
+        return f"ok: purged {deleted}"
     except Exception as e:
-        logger.error(f"❌ Ошибка логина: {e}")
+        conn.rollback()
+        logger.error(f"❌ Ошибка очистки кэша Superset: {e}")
         raise
-
-    # Устанавливаем JWT в заголовки сессии
-    session.headers.update({"Authorization": f"Bearer {access_token}"})
-
-    # 2. Получение CSRF-токена
-    csrf_url = f"{superset_url}/api/v1/security/csrf_token/"
-    try:
-        csrf_resp = session.get(csrf_url, timeout=30)
-        csrf_resp.raise_for_status()
-        csrf_token = csrf_resp.json().get("result")
-        if not csrf_token:
-            raise ValueError("CSRF token не найден в ответе")
-        logger.info("✅ Получен CSRF-токен")
-    except Exception as e:
-        logger.error(f"❌ Ошибка получения CSRF: {e}")
-        raise
-
-    # Добавляем CSRF-токен в заголовки сессии
-    session.headers.update({"X-CSRFToken": csrf_token})
-
-    # 3. Инвалидация кэша
-    invalidate_url = f"{superset_url}/api/v1/cachekey/invalidate"
-    payload = {"datasource_uids": [dataset_uid]}
-
-    try:
-        resp = session.post(invalidate_url, json=payload, timeout=30)
-        resp.raise_for_status()
-        logger.info(f"✅ Кэш инвалидирован для {dataset_uid}")
-        return "ok"
-    except Exception as e:
-        logger.error(f"❌ Ошибка инвалидации: {e}")
-        raise
+    finally:
+        conn.close()
 
 
 with DAG(
