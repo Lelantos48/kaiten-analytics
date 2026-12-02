@@ -181,6 +181,25 @@ class PostgresConnector:
             dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
         return dt
 
+    @staticmethod
+    def _is_card_closed(card_data: Dict[str, Any]) -> bool:
+        """
+        Признак закрытой карточки.
+
+        API Кайтен не отдаёт поле is_closed: раньше код читал
+        card_data.get('is_closed', False) и всегда получал False, поэтому
+        фильтр «Закрыта» на дашборде не работал ни для одной карточки.
+        Закрытой считаем карточку, если она заархивирована, либо у неё
+        condition=2 (1 — в работе, 2 — архив), либо заполнен completed_at.
+        """
+        if card_data.get('is_closed') is not None:
+            return bool(card_data.get('is_closed'))
+        if card_data.get('archived'):
+            return True
+        if str(card_data.get('condition')) == '2':
+            return True
+        return card_data.get('completed_at') is not None
+
     def insert_or_update_card(self, card_data: Dict[str, Any]) -> None:
         """
         Вставка или обновление карточки.
@@ -226,7 +245,7 @@ class PostgresConnector:
                 str(card_data.get('column_id')) if card_data.get('column_id') else None,
                 str(card_data.get('space_id')) if card_data.get('space_id') else None,
                 card_data.get('task_type'),
-                card_data.get('is_closed', False),
+                self._is_card_closed(card_data),
                 str(card_data.get('assignee_id')) if card_data.get('assignee_id') else None,
                 str(card_data.get('card_type_id')) if card_data.get('card_type_id') else None,
                 created_at,
@@ -341,6 +360,31 @@ class PostgresConnector:
             setattr(self, cache_attr, cached)
         return cached
 
+    def _checked_fk(self, value: Optional[str], valid: set, what: str,
+                    card_id: str) -> Optional[str]:
+        """
+        Возвращает значение, только если оно есть в справочнике, иначе NULL.
+        Про отсутствующий идентификатор предупреждает ОДИН раз за запуск:
+        иначе на историю с системными пользователями вроде -1 лог раздувается
+        до сотен килобайт одинаковых строк.
+        """
+        if value is None or value == '':
+            return None
+        value = str(value)
+        if value in valid:
+            return value
+        warned = getattr(self, '_fk_warned', None)
+        if warned is None:
+            warned = self._fk_warned = set()
+        key = (what, value)
+        if key not in warned:
+            warned.add(key)
+            logger.warning(
+                f"⚠️ {what} {value} отсутствует в справочнике, пишу NULL "
+                f"(первая карточка: {card_id})"
+            )
+        return None
+
     def insert_location_history(self, record: Dict[str, Any], card_id: str,
                                 from_column_id: Optional[str] = None) -> int:
         """
@@ -371,17 +415,6 @@ class PostgresConnector:
         columns_ok = self._cached_ids('columns', 'column_id')
         users_ok = self._cached_ids('users', 'user_id')
 
-        def _fk(value: Optional[str], valid: set, what: str) -> Optional[str]:
-            if value is None or value == '':
-                return None
-            value = str(value)
-            if value not in valid:
-                logger.warning(
-                    f"⚠️ Карточка {card_id}: {what} {value} отсутствует в справочнике, пишу NULL"
-                )
-                return None
-            return value
-
         conn = self.get_connection()
         cur = conn.cursor()
         try:
@@ -394,10 +427,10 @@ class PostgresConnector:
                     user_id = EXCLUDED.user_id
             """, (
                 card_id,
-                _fk(from_column_id, columns_ok, 'колонка-источник'),
-                _fk(to_column_id, columns_ok, 'колонка-назначение'),
+                self._checked_fk(from_column_id, columns_ok, 'колонка-источник', card_id),
+                self._checked_fk(to_column_id, columns_ok, 'колонка-назначение', card_id),
                 moved_at,
-                _fk(user_id, users_ok, 'пользователь')
+                self._checked_fk(user_id, users_ok, 'пользователь', card_id)
             ))
             conn.commit()
             return 1

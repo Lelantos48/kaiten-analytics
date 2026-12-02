@@ -2,6 +2,7 @@
 Полный ETL пайплайн для Kaiten Analytics
 """
 import logging
+import time
 import requests
 from datetime import datetime
 from typing import Dict, Any, Optional, List
@@ -34,22 +35,44 @@ class KaitenPipeline:
         self.extractor = CustomFieldsExtractor(self.api)
         logger.info("✅ KaitenPipeline инициализирован")
 
-    def _safe_api_call(self, func, *args, default=None, context: str = "", **kwargs):
+    def _safe_api_call(self, func, *args, default=None, context: str = "",
+                       attempts: int = 3, **kwargs):
         """
         Безопасный вызов API Kaiten.
-        При 403/404 логирует предупреждение и возвращает default.
-        Остальные ошибки пробрасывает.
+
+        403/404 — объект удалён или нет прав: пишем предупреждение и возвращаем
+        default. Транзиентные сбои (429, 5xx, обрыв соединения, таймаут)
+        повторяем с нарастающей паузой: раньше одиночный сетевой сбой обрывал
+        весь ETL вместе с загрузкой истории на 10 минут. Остальные ошибки
+        пробрасываем.
         """
-        try:
-            return func(*args, **kwargs)
-        except requests.exceptions.HTTPError as e:
-            status = e.response.status_code if e.response is not None else None
-            if status in (403, 404):
-                logger.warning(
-                    f"⚠️ {context}: недоступно (удалено или нет прав), пропускаю"
-                )
-                return default
-            raise
+        retryable_statuses = (429, 500, 502, 503, 504)
+        for attempt in range(1, attempts + 1):
+            try:
+                return func(*args, **kwargs)
+            except requests.exceptions.HTTPError as e:
+                status = e.response.status_code if e.response is not None else None
+                if status in (403, 404):
+                    logger.warning(
+                        f"⚠️ {context}: недоступно (удалено или нет прав), пропускаю"
+                    )
+                    return default
+                if status in retryable_statuses and attempt < attempts:
+                    delay = 2 ** attempt
+                    logger.warning(f"⚠️ {context}: HTTP {status}, повтор через {delay} с")
+                    time.sleep(delay)
+                    continue
+                raise
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+                if attempt < attempts:
+                    delay = 2 ** attempt
+                    logger.warning(
+                        f"⚠️ {context}: {type(e).__name__}, повтор через {delay} с"
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+        return default
 
     def run_spaces_etl(self) -> int:
         """Загрузка пространств"""
